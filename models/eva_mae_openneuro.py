@@ -12,7 +12,7 @@ from torch._dynamo import OptimizedModule
 import torch.distributed as dist
 from einops import rearrange
 from peft import get_peft_model, LoraConfig, TaskType
-from base_model import BaseModel
+from VLM.SSL3D_classification.base_model_ori import BaseModel
 from models.classification_head import ClassificationHead
 from batchgenerators.utilities.file_and_folder_operations import join, load_json, isfile
 

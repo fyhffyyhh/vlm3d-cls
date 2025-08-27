@@ -40,6 +40,7 @@ from batchgeneratorsv2.transforms.utils.seg_to_regions import (
 )
 from typing import Tuple, Union, List
 import numpy as np
+import torchvision.transforms as tf
 
 
 @staticmethod
@@ -63,6 +64,7 @@ def get_training_transforms(
     else:
         patch_size_spatial = patch_size
         ignore_axes = None
+
     transforms.append(
         SpatialTransform(
             patch_size_spatial,

@@ -25,6 +25,87 @@ from metrics.balanced_accuracy import BalancedAccuracy
 from augmentation.mixup import mixup_criterion, mixup_data
 from metrics.conf_mat import ConfusionMatrix
 from regularization.sam import SAM
+from torch.utils.data import DataLoader, RandomSampler,SubsetRandomSampler
+import numpy as np
+
+def extract_label_name(filename):
+    # 从文件名中提取标签名称，例如 'valid_1005_a_1_arterial.nii.gz' -> 'arterial'
+    return filename.split('_')[4].replace(".nii.gz", "") 
+
+def extract_prefix(filename):
+    # 提取前缀，比如 'valid_1005_a_1_arterial.nii.gz' -> 'valid_1005_a_1'
+    return "_".join(filename.split('_')[:4])
+
+def fuse_predictions(y, idd): #, label_masks):
+    # 初始化融合结果为 18 维零向量
+    label_masks = {
+        "material": [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        "arterial": [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        "heart":    [0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        "lung":     [0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 1],
+        "trachea":  [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0],
+        "hiatal":   [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        "lymphadenopathy": [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    }
+        # ===== 前缀一致性检查 =====
+    prefixes = [extract_prefix(fname) for fname in idd]
+    if len(set(prefixes)) > 1:
+        print(f"WARNING: 文件名前缀不一致: {set(prefixes)}")
+    fused_result = torch.zeros(18, dtype=torch.float32, device=y.device)
+    
+    # 遍历每个预测向量和对应的文件名
+    for i, filename in enumerate(idd):
+        # 提取标签名称
+        label_name = extract_label_name(filename)
+        # print(f"Processing file: {filename},label_name: {label_name}")
+        
+        # 获取对应的掩码，如果标签不在 label_masks 中，使用零向量
+        mask = label_masks[label_name] # , np.zeros(18)
+        mask = torch.tensor(mask, dtype=torch.float32)  # 转换为tensor
+        mask = mask.to(y.device)  # 确保掩码在同一设备上
+        
+        # 将预测向量 y[i] 与掩码相乘，并与融合结果进行逻辑或操作
+        masked_y = y[i] * mask  # 只保留掩码为 1 的位置
+        fused_result += masked_y
+        # print(f"fused_result: {fused_result}, y[i]:{y[i]},masked_y: {masked_y}, mask: {mask}")
+        # fused_result = torch.maximum(fused_result, masked_y)  # 逐位取最大值（逻辑或）
+    # print(f"y:{y},fused_result: {fused_result}")
+    
+    return fused_result
+
+class MaskedBCEWithLogitsLoss(nn.Module):
+    def __init__(self, pos_weight):
+        super(MaskedBCEWithLogitsLoss, self).__init__()
+        self.pos_weight = pos_weight
+
+    def forward(self, logits, targets, query_mask):
+        """
+        logits: shape [B, C]
+        targets: shape [B, C]
+        query_mask: shape [B, C], 0或1
+        """
+        # 确保所有输入在同一设备
+        device = logits.device
+        logits = logits.to(device)
+        targets = targets.to(device)
+        query_mask = query_mask.to(device)
+        self.pos_weight = self.pos_weight.to(device)        
+        # 逐样本逐类别loss（不reduction）
+        bce_loss = F.binary_cross_entropy_with_logits(logits, targets, pos_weight=self.pos_weight, reduction='none')  # shape: [B, C]
+
+        # mask掉query_mask=0的loss
+        masked_loss = bce_loss * query_mask
+
+        # 平均loss：除以mask区域的数量
+        reduced_loss = torch.sum(masked_loss) / (torch.sum(query_mask) + 1e-14)
+
+        return reduced_loss
+
+# 实例化
+
+
+# 调用
+# loss = criterion(logits, targets, query_mask)
 
 
 class BaseModel(L.LightningModule):
@@ -65,6 +146,7 @@ class BaseModel(L.LightningModule):
 
         # Task
         self.task = task
+        self._best_val_acc = 0
 
         # Metrics
         self.metric_computation_mode = metric_computation_mode
@@ -217,7 +299,18 @@ class BaseModel(L.LightningModule):
                     label_smoothing=self.label_smoothing
                 )
             elif self.subtask == "multilabel":
-                self.criterion = nn.BCEWithLogitsLoss()
+                weights = torch.tensor([9.211362733, 2.384068466, 8.295479204, 32.8629776, 2.992233613,
+                        6.064870808, 3.176470588, 4.187083754, 3.022222222, 1.216071737,
+                        1.677849552, 3.152851834, 7.123261694, 18.16629381, 13.8480647,
+                        6.335045662, 10.81701149, 13.40695067]).cuda()
+                
+                # weights = torch.tensor([7, 2.5 , 8, 12,2.9,5,2.8,4,3,1.2,1.5,2.7,7,11,8,4,8,11]).cuda()
+                # 平滑权重：w_i = sqrt(w_i)# log(1 + w_i)
+                smoothed_weights = torch.sqrt(weights)
+                # torch.log(1 + weights)
+                self.criterion = nn.BCEWithLogitsLoss(pos_weight=smoothed_weights,reduction='none')  
+
+                # self.criterion = MaskedBCEWithLogitsLoss(pos_weight=smoothed_weights) #自定义的加入structure_mask的BCEWithLogitsLoss
         elif self.task == "Regression":
             self.criterion = nn.MSELoss()
 
@@ -225,8 +318,8 @@ class BaseModel(L.LightningModule):
         pass
 
     def training_step(self, batch, batch_idx):
-
-        x, y = batch
+        # print(f"Training step: batch_idx={batch_idx}, batch_size={len(batch[0])}")
+        x, y, struct_mask = batch
 
         if self.mixup:
             inputs, targets_a, targets_b, lam = mixup_data(x, y, alpha=self.mixup_alpha)
@@ -270,9 +363,17 @@ class BaseModel(L.LightningModule):
             if self.mixup:
                 loss = mixup_criterion(self.criterion, y_hat, targets_a, targets_b, lam)
             else:
-                loss = self.criterion(
-                    y_hat, y.float() if self.subtask == "multilabel" else y
+                # print("use BCE loss with label masks")
+                # print(f"y_hat.shape={y_hat.shape}, y.shape={y.shape}, struct_mask.shape={struct_mask.shape}")
+                # print(f"y_hat type: {type(y_hat)}, y type: {type(y)}, struct_mask type: {type(struct_mask)}")
+                # print(f"y_hat: {y_hat}, y: {y}, struct_mask: {struct_mask}")
+                bce_loss = self.criterion(
+                    y_hat, y.float() if self.subtask == "multilabel" else y #, struct_mask
                 )
+                masked_loss = bce_loss * struct_mask
+                # 平均loss：除以mask区域的数量
+                loss = torch.sum(masked_loss) / (torch.sum(struct_mask) + 1e-14)
+
 
         self.log(
             "Train/loss",
@@ -320,15 +421,28 @@ class BaseModel(L.LightningModule):
         return loss
 
     def validation_step(self, batch, batch_idx):
-        x, y = batch
+        x, y, struct_mask = batch #,idd
+
+
+
+        # self.predictions.append(y_hat)
+
+
+        # print('fused_y:',fused_y)
+        # print('fused_y_hat:',fused_y_hat)
+        # return fused_y.unsqueeze(0), fused_y_hat.unsqueeze(0) # ,label_mask,idd
+    
         y_hat = self(x)
 
         if self.num_classes == 1:
             y_hat = y_hat.view(-1)
 
-        val_loss = self.criterion(
+        bce_loss = self.criterion(
             y_hat, y.float() if self.subtask == "multilabel" else y
         )
+        masked_loss = bce_loss * struct_mask
+        # 平均loss：除以mask区域的数量
+        val_loss = torch.sum(masked_loss) / (torch.sum(struct_mask) + 1e-14)
         self.log(
             "Val/loss",
             val_loss,
@@ -364,8 +478,8 @@ class BaseModel(L.LightningModule):
                 self.val_metrics.update(y_hat.detach(), y)
 
 
-        if hasattr(self, "val_conf_mat"):
-            self.val_conf_mat.update(y_hat, y)
+        # if hasattr(self, "val_conf_mat"):
+        #     self.val_conf_mat.update(y_hat, y)
         if hasattr(self, "val_preds"):
             """self.val_pred_list.extend(y_hat.detach().cpu())
             self.val_label_list.extend(y.detach().cpu())"""
@@ -381,18 +495,37 @@ class BaseModel(L.LightningModule):
 
     def predict_step(self, batch, batch_idx):
 
-        x, y = batch
+        x, y ,label_mask, idd= batch
+        # print('y:',y)
+        # print('label_mask:',label_mask)
+        # print('idd:',idd)
         y_hat = self(x)
 
         if self.num_classes == 1:
             y_hat = y_hat.view(-1)
 
-        # self.predictions.append(y_hat)
-        return y, y_hat
+     
+        fused_y = fuse_predictions(y, idd) #, label_mask)
+        fused_y_hat = fuse_predictions(y_hat, idd) #, label_mask)
+
+        # print('fused_y:',fused_y)
+        # print('fused_y_hat:',fused_y_hat)
+        return fused_y.unsqueeze(0), fused_y_hat.unsqueeze(0),idd # ,label_mask,idd
 
     def on_validation_epoch_end(self) -> None:
+        val_loss = self.trainer.callback_metrics.get("Val/loss", None)
+        if val_loss is not None and self.trainer.is_global_zero:
+            print(f"[Val Epoch {self.current_epoch}] Val/Loss: {val_loss:.4f}")
+        
         if self.metric_computation_mode == "epochwise":
             metrics_res = self.val_metrics.compute()
+            if self.trainer.is_global_zero:
+                metrics_str = " | ".join(
+                    f"{k}: {v:.4f}" if not torch.isnan(v) else f"{k}: NaN"
+                    for k, v in metrics_res.items()
+                )
+                print(f"[val Epoch {self.current_epoch}] {metrics_str}")
+
             if "Val/F1_per_class" in metrics_res.keys():
                 for i, value in enumerate(metrics_res["Val/F1_per_class"]):
                     metrics_res["Val/F1_class_{}".format(i)] = (
@@ -477,9 +610,48 @@ class BaseModel(L.LightningModule):
             self.val_labels.reset()
             self.val_indices.reset()
 
+        # save ckpt
+        # if hasattr(self.trainer, "current_epoch") and self.trainer.current_epoch > 30:
+        #     val_acc = self.trainer.callback_metrics.get("Val/F1") #or \
+        #             #   self.trainer.callback_metrics.get("Val/acc") or \
+        #             #   self.trainer.callback_metrics.get("val_acc")
+        #     if val_acc is not None:
+        #         val_acc = val_acc.item() if hasattr(val_acc, "item") else val_acc
+        #         # if not hasattr(self, "_best_val_acc"):
+        #         #     self._best_val_acc = val_acc
+        #         if val_acc > self._best_val_acc:
+        #             self._best_val_acc = val_acc
+        #             if self.trainer.is_global_zero:
+        #                 save_path = f"{self.trainer.log_dir}/best_f1{val_acc:.4f}_epoch{self.trainer.current_epoch}.pth"
+        #                 torch.save(self.state_dict(), save_path)
+        #                 print(f"[INFO] Epoch {self.trainer.current_epoch}: val_f1 improved to {val_acc:.4f}, model saved to {save_path}")
+
+
+
     def on_train_epoch_end(self) -> None:
+        train_loss = self.trainer.callback_metrics.get("Train/loss", None)
+        if train_loss is not None and self.trainer.is_global_zero:
+            optimizers = self.trainer.optimizers
+            if optimizers:
+                lr_list = [group["lr"] for group in optimizers[0].param_groups]  # 假设使用单个优化器
+                if len(lr_list) == 1:
+                    print(f"[[Train Epoch {self.current_epoch}] Train/Loss: {train_loss:.4f}, Learning Rate: {lr_list[0]:.6f}")
+                else:
+                    lr_str = " | ".join(f"LR_group_{i}: {lr:.6f}" for i, lr in enumerate(lr_list))
+                    print(f"[Train Epoch {self.current_epoch}] Train/Loss: {train_loss:.4f}, Learning Rates: {lr_str}")
+            else:
+                print(f"[Train Epoch {self.current_epoch}] Train/Loss: {train_loss:.4f}")
+                
         if self.metric_computation_mode == "epochwise":
             metrics_res = self.train_metrics.compute()
+                    # ===== 显式打印本轮 loss 和 metric =====
+            if self.trainer.is_global_zero:
+                metrics_str = " | ".join(
+                    f"{k}: {v:.4f}" if not torch.isnan(v) else f"{k}: NaN"
+                    for k, v in metrics_res.items()
+                )
+                print(f"[Train Epoch {self.current_epoch}] {metrics_str}")
+                
             if "Train/F1_per_class" in metrics_res.keys():
                 for i, value in enumerate(metrics_res["Train/F1_per_class"]):
                     metrics_res["Train/F1_class_{}".format(i)] = (
@@ -523,7 +695,12 @@ class BaseModel(L.LightningModule):
         # from models.resnet import BasicBlock, Bottleneck
         # from models.wide_resnet import BasicBlock as Wide_BasicBlock
         # from models.wide_resnet import Bottleneck as Wide_Bottleneck
-
+        # total_len = 50#len(self.train_dataset)
+        # subset_size = int(total_len * 0.1)
+        # indices = np.random.choice(total_len, size=subset_size, replace=False)
+        # self.current_sampler = SubsetRandomSampler(indices)
+        # self.trainer.reset_train_dataloader()
+        print("Training start")
         if not self.pretrained:
             print("Initializing weights")
             for m in self.modules():
@@ -541,7 +718,33 @@ class BaseModel(L.LightningModule):
                     nn.init.normal_(m.weight, std=1e-3)
                     if m.bias is not None:
                         nn.init.constant_(m.bias, 0)
+        else:
+            import os
+            self.pretrained_path = "/yinghepool/fangyunhan/VLM/SSL3D_classification/run/ckpt/ctrate/checkpoints/output_crop/0/epoch=311-crop_mask-val_F1=0.00.ckpt"
+            if hasattr(self, "pretrained_path") and os.path.exists(self.pretrained_path):
+                print(f"Loading pretrained weights from {self.pretrained_path}")
+                checkpoint = torch.load(self.pretrained_path, map_location='cpu')
+                state_dict = checkpoint.get('state_dict', checkpoint)  # 兼容不同格式的检查点
+                self.load_state_dict(state_dict, strict=True)
+                print("Pretrained weights loaded successfully")
+            
+            
+            # "/yinghepool/fangyunhan/VLM/SSL3D_classification/pretrain/checkpoint_latest.pth"
+            # if hasattr(self, "pretrained_path") and os.path.exists(self.pretrained_path):
+            #     print(f"Loading pretrained weights from {self.pretrained_path}")
+            #     checkpoint = torch.load(self.pretrained_path, map_location="cpu")
+            
+            #     encoder_state_dict = {
+            #             f"res_unet.{k}": v for k, v in checkpoint["network_weights"].items()
+            #             if not k.startswith("decoder.seg_layers.")
+            #         }
+                
+            #     missing_keys, unexpected_keys = self.encoder.load_state_dict(encoder_state_dict, strict=False)
+            #     print(f"缺失的键: {missing_keys}")
+            #     print(f"多余的键: {unexpected_keys}")
 
+            else:
+                print(f"Warning: Pretrained path {self.pretrained_path} does not exist!")
             # Zero-initialize the last BN in each residual branch,
             # so that the residual branch starts with zeros, and each residual block behaves like an identity.
             # This improves the model by 0.2~0.3% according to https://arxiv.org/abs/1706.02677

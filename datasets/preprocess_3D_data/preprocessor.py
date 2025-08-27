@@ -20,15 +20,15 @@ import numpy as np
 from batchgenerators.utilities.file_and_folder_operations import *
 from tqdm import tqdm
 
-import nnunetv2
-from nnunetv2.paths import nnUNet4Cls_preprocessed, nnUNet4Cls_raw
-from nnunetv2.preprocessing.cropping.cropping import crop_to_nonzero
-from nnunetv2.preprocessing.resampling.default_resampling import compute_new_shape
-from nnunetv2.training.dataloading.nnunet4cls_dataset import nnUNet4ClsDatasetBlosc2
-from nnunetv2.utilities.dataset_name_id_conversion import maybe_convert_to_dataset_name_cls
-from nnunetv2.utilities.find_class_by_name import recursive_find_python_class
-from nnunetv2.utilities.plans_handling.plans_handler import PlansManager, ConfigurationManager
-from nnunetv2.utilities.utils import get_filenames_of_train_images
+import nnunetv2_edit
+from nnunetv2_edit.paths import nnUNet4Cls_preprocessed, nnUNet4Cls_raw
+from nnunetv2_edit.preprocessing.cropping.cropping import crop_to_nonzero
+from nnunetv2_edit.preprocessing.resampling.default_resampling import compute_new_shape
+from nnunetv2_edit.training.dataloading.nnunet4cls_dataset import nnUNet4ClsDatasetBlosc2
+from nnunetv2_edit.utilities.dataset_name_id_conversion import maybe_convert_to_dataset_name_cls
+from nnunetv2_edit.utilities.find_class_by_name import recursive_find_python_class
+from nnunetv2_edit.utilities.plans_handling.plans_handler import PlansManager, ConfigurationManager
+from nnunetv2_edit.utilities.utils import get_filenames_of_train_images
 
 
 class ClsPreprocessor(object):
@@ -117,7 +117,7 @@ class ClsPreprocessor(object):
                    foreground_intensity_properties_per_channel: dict) -> np.ndarray:
         for c in range(data.shape[0]):
             scheme = configuration_manager.normalization_schemes[c]
-            normalizer_class = recursive_find_python_class(join(nnunetv2.__path__[0], "preprocessing", "normalization"),
+            normalizer_class = recursive_find_python_class(join(nnunetv2_edit.__path__[0], "preprocessing", "normalization"),
                                                            scheme,
                                                            'nnunetv2.preprocessing.normalization')
             if normalizer_class is None:

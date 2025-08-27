@@ -4,7 +4,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from lightning.pytorch import LightningDataModule
-from torch.utils.data import DataLoader, RandomSampler
+from torch.utils.data import DataLoader, RandomSampler,SubsetRandomSampler
 
 
 class BaseDataModule(LightningDataModule):
@@ -52,12 +52,19 @@ class BaseDataModule(LightningDataModule):
             )
 
         else:
-            print("RandomSampler with replacement is used!")
-            random_sampler = RandomSampler(
-                self.train_dataset,
-                replacement=True,
-                num_samples=len(self.train_dataset),
-            )
+            # print("RandomSampler with replacement is used!")
+            sampler = getattr(self, "current_sampler", None)
+            if sampler is None:
+                # 总长度 & 每轮采样数量
+                total_len = len(self.train_dataset)
+                fraction = 0.1  # 比如使用10%的训练集
+                subset_size = int(total_len * fraction)
+
+                # 随机选取不重复索引（无放回）
+                indices = np.random.choice(total_len, size=subset_size, replace=False)
+                # print('first_10_train_data_indices:',indices[0:10])
+                sampler = SubsetRandomSampler(indices)
+
             trainloader = DataLoader(
                 self.train_dataset,
                 batch_size=self.batch_size,
@@ -65,10 +72,27 @@ class BaseDataModule(LightningDataModule):
                 pin_memory=True,
                 worker_init_fn=seed_worker,
                 persistent_workers=True,
-                sampler=random_sampler,
+                sampler=sampler,
             )
-
-        return trainloader
+            return trainloader
+        #     num_samples_per_epoch = 20
+        #     random_sampler = RandomSampler(
+        #         self.train_dataset,
+        #         replacement=True, #有放回抽样
+        #         num_samples=num_samples_per_epoch,#len(self.train_dataset),
+        #         generator=torch.Generator().manual_seed(2025) #
+        #     )
+        #     trainloader = DataLoader(
+        #         self.train_dataset,
+        #         batch_size=self.batch_size,
+        #         num_workers=self.num_workers,
+        #         pin_memory=True,
+        #         worker_init_fn=seed_worker,
+        #         persistent_workers=True,
+        #         sampler=random_sampler,
+        #     )
+        # # print(f"Number of batches: {len(trainloader)}")
+        # return trainloader
 
     def val_dataloader(self):
         valloader = DataLoader(
@@ -104,7 +128,7 @@ class BaseDataModule(LightningDataModule):
             num_workers=self.num_workers,
             pin_memory=True,
             worker_init_fn=seed_worker,
-            persistent_workers=True,
+            persistent_workers=False, # True,
         )
 
         return predictloader

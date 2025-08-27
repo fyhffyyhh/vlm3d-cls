@@ -7,9 +7,11 @@ from hydra.utils import instantiate
 from lightning.pytorch import seed_everything
 from omegaconf import OmegaConf
 import torch
-
 from parsing_utils import make_omegaconf_resolvers
+from pytorch_lightning.callbacks import ModelCheckpoint
 
+os.environ["WANDB_API_KEY"] = 'edb9a2998cefa01b05cc65e7ec6356d0478d538a' 
+os.environ["WANDB_MODE"] = "offline"   
 
 @hydra.main(version_base=None, config_path="./cli_configs", config_name="train")
 def main(cfg):
@@ -18,7 +20,7 @@ def main(cfg):
     if cfg.seed:
         seed_everything(cfg.seed)
         cfg.trainer.benchmark = False
-        cfg.trainer.deterministic = True
+        cfg.trainer.deterministic = False #True
 
     # setup logger
     try:
@@ -75,6 +77,8 @@ def main(cfg):
         if cfg.model.compile:
             model = torch.compile(model, mode="default")
         dataset = instantiate(cfg.data).module
+        # print(f"dataset: {len(dataset)}")
+        
 
         # log hypperparams and drop stuff that shouldn't be logged
         ## Model
@@ -113,7 +117,9 @@ def main(cfg):
         if cfg_dict["val_only"]:
             trainer.validate(model, dataset)
         else:
+            print(trainer.callbacks)
             trainer.fit(model, dataset)
+            # ,ckpt_path = '/yinghepool/fangyunhan/VLM/SSL3D_classification/run/exp/catrate/checkpoints/output_crop/0/epoch=26-crop-256-val_F1=0.00.ckpt')
 
         wandb.finish()
 

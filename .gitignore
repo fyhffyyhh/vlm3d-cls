@@ -1,6 +1,13 @@
 # dataset and mlflow
 data/
 experiments/
+crop_infer/
+output/
+outputs/
+pretrain/
+run/
+seg_outpput/
+lightning_logs/
 cluster_jobs.txt
 # Byte-compiled / optimized / DLL files
 __pycache__/
